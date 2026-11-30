@@ -501,15 +501,6 @@ class McpTransport:
 
 
 # ------------------------------------------------------------------------------------------ login
-def _port_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        try:
-            s.bind(("127.0.0.1", port))
-            return True
-        except OSError:
-            return False
-
-
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -578,20 +569,23 @@ class _CallbackServer:
 
 
 def login(store: TokenStore, url: str = MCP_URL) -> dict:
-    """Interactive login: confidential client, authorization code + PKCE, fixed persisted loopback redirect.
+    """Interactive login: a new confidential-client registration, authorization code + PKCE, loopback redirect.
 
+    Every login registers anew (§4.2): Rohlik's client secrets expire and the SDK ignores `client_secret_expires_at`,
+    so a kept registration would fail the token exchange with `invalid_client` at every later login.
     Returns facts for the envelope (V2): auth method, whether a refresh token was issued, token lifetime."""
-    auth = store.auth.load()
-    client = auth.get("client") or {}
-    port = client.get("port")
-    if not port or not _port_free(port):
-        if client:
-            store.clear_client()  # re-register with a new loopback port
-        port = _free_port()
+    port = _free_port()
     store.clear_tokens()
+    if store.access() is not None or store.refresh_token() is not None:
+        # The keyring swallows failed deletes; a surviving token would let the SDK skip the login altogether.
+        raise KeyringFailure("the OS keyring couldn't remove the previous Rohlik session")
+    store.clear_client()
     last_error: Exception | None = None
+    opened = False
     for method in ("client_secret_basic", "client_secret_post"):
         def show(u: str) -> None:
+            nonlocal opened
+            opened = True
             print("Log in to Rohlik in the browser tab that just opened (or open this URL yourself). "
                   "When it says 'Rohlik login complete' you are done. Waiting up to 5 minutes.\n" + u,
                   file=sys.stderr, flush=True)
@@ -615,7 +609,9 @@ def login(store: TokenStore, url: str = MCP_URL) -> dict:
                     "granted_scope": store.auth.load().get("granted_scope")}
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            if "registration" not in str(exc).lower() and "token_endpoint_auth_method" not in str(exc).lower():
+            text = str(exc).lower()
+            # Only a registration refused before the browser step is retried, with the other auth method.
+            if opened or ("registration" not in text and "token_endpoint_auth_method" not in text):
                 break
             store.clear_client()
         finally:

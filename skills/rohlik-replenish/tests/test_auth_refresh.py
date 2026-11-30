@@ -15,6 +15,7 @@ processes."""
 import base64
 import hashlib
 import json
+import socket
 import threading
 import time
 import urllib.request
@@ -33,16 +34,29 @@ PRM = "https://mcp.rohlik.cz/.well-known/oauth-protected-resource/mcp"
 AS = "https://identity.rohlik.cz"
 TOKEN = f"{AS}/oauth2/token"
 WRONG_TOKEN_URL = "https://mcp.rohlik.cz/token"  # where the SDK sends a refresh when it knows no metadata
+SECRET_LIFETIME_S = 30 * 86400  # Rohlik's client secrets, observed 2026-11-30
+
+
+def invalid_client(reason: str):
+    """Rohlik's answer to a client it can't authenticate (live, 2026-11-30)."""
+    import httpx2
+
+    return httpx2.Response(401, json={"error_description": f"Client authentication failed: {reason}",
+                                      "error": "invalid_client",
+                                      "error_uri": "https://datatracker.ietf.org/doc/html/rfc6749#section-3.2.1"})
 
 
 class Rohlik:
     def __init__(self, fixtures: Path):
         self.fake = FakeRohlik.from_dir(fixtures)
         self.requests: list[dict] = []
+        self.clients: dict[str, dict] = {}  # client ID -> its secret and when the secret expires
+        self.registered = 0
         self.codes: dict[str, str] = {}  # authorization code -> PKCE challenge
         self.access: set[str] = set()
-        self.refresh: set[str] = set()
+        self.refresh: dict[str, str] = {}  # refresh token -> the client it was issued to
         self.reject_refresh = False
+        self.reject_clients: str | None = None  # a reason: every token request then fails client authentication
         self.rotate = True  # False: a refresh answer carries no refresh token, and the old one stays valid
         self.issued = 0
         self.browser_opened: list[str] = []
@@ -79,9 +93,14 @@ class Rohlik:
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"]})
         if url == f"{AS}/connect/register":
-            # like Rohlik (V2): a confidential client, registered as client_secret_post whatever was asked
-            return httpx2.Response(201, json={**json.loads(request.content), "client_id": "client-1",
-                                              "client_secret": "secret-1",
+            # like Rohlik (V2): a confidential client, registered as client_secret_post whatever was asked, whose
+            # secret expires after 30 days
+            self.registered += 1
+            n, issued = self.registered, int(time.time())
+            self.clients[f"client-{n}"] = {"secret": f"secret-{n}", "expires_at": issued + SECRET_LIFETIME_S}
+            return httpx2.Response(201, json={**json.loads(request.content), "client_id": f"client-{n}",
+                                              "client_secret": f"secret-{n}", "client_id_issued_at": issued,
+                                              "client_secret_expires_at": issued + SECRET_LIFETIME_S,
                                               "token_endpoint_auth_method": "client_secret_post"})
         if url == TOKEN:
             return self._token(form)
@@ -92,15 +111,21 @@ class Rohlik:
     def _token(self, form: dict):
         import httpx2
 
-        if form.get("client_id") != "client-1" or form.get("client_secret") != "secret-1":
-            return httpx2.Response(401, json={"error": "invalid_client"})
+        client_id = form.get("client_id", "")
+        client = self.clients.get(client_id)
+        if client is None or form.get("client_secret") != client["secret"]:
+            return invalid_client("client_id")
+        if self.reject_clients:
+            return invalid_client(self.reject_clients)
+        if client["expires_at"] <= time.time():
+            return invalid_client("client_secret_expires_at")
         if form["grant_type"] == "authorization_code":
             challenge = self.codes.pop(form.get("code", ""), None)
             digest = base64.urlsafe_b64encode(hashlib.sha256(form.get("code_verifier", "").encode()).digest())
             if challenge is None or digest.rstrip(b"=").decode() != challenge:
                 return httpx2.Response(400, json={"error": "invalid_grant"})
         elif form["grant_type"] == "refresh_token":
-            if self.reject_refresh or form.get("refresh_token") not in self.refresh:
+            if self.reject_refresh or self.refresh.get(form.get("refresh_token", "")) != client_id:
                 return httpx2.Response(400, json={"error": "invalid_grant"})
             if not self.rotate:
                 self.issued += 1
@@ -108,13 +133,13 @@ class Rohlik:
                 self.access.add(access)
                 return httpx2.Response(200, json={"access_token": access, "token_type": "Bearer",
                                                   "expires_in": 28799, "scope": "openid roles email"})
-            self.refresh.discard(form["refresh_token"])  # rotation: each refresh token works once
+            del self.refresh[form["refresh_token"]]  # rotation: each refresh token works once
         else:
             return httpx2.Response(400, json={"error": "unsupported_grant_type"})
         self.issued += 1
         access, refresh = f"access-{self.issued}", f"refresh-{self.issued}"
         self.access.add(access)
-        self.refresh.add(refresh)
+        self.refresh[refresh] = client_id
         return httpx2.Response(200, json={"access_token": access, "token_type": "Bearer", "expires_in": 28799,
                                           "refresh_token": refresh, "scope": "openid roles email"})
 
@@ -148,6 +173,10 @@ class Rohlik:
     # views
     def grants(self, since: int = 0) -> list[str]:
         return [r["form"].get("grant_type") for r in self.requests[since:] if r["url"] == TOKEN]
+
+    def token_clients(self, since: int = 0) -> list[tuple[str, str]]:
+        return [(r["form"].get("grant_type"), r["form"].get("client_id")) for r in self.requests[since:]
+                if r["url"] == TOKEN]
 
     def tool_calls(self, since: int = 0) -> list[dict]:
         return [r for r in self.requests[since:] if r["rpc"] == "tools/call"]
@@ -184,6 +213,13 @@ def command(capsys, *argv) -> dict:
     return json.loads(capsys.readouterr().out)  # exactly one envelope
 
 
+def expire_access_token(rohlik) -> None:
+    secrets = SecretStore(backend=rohlik.keyring)
+    access = json.loads(secrets.get("access_token"))
+    access["expires_at"] = time.time() - 3600
+    secrets.set("access_token", json.dumps(access))
+
+
 def log_in_then_expire(rohlik, capsys) -> None:
     env = command(capsys, "login")
     assert env["status"] == "ok" and env["data"]["refresh_token_issued"] is True, env
@@ -192,10 +228,7 @@ def log_in_then_expire(rohlik, capsys) -> None:
     assert env["data"]["missing_allowlisted_tools"] == []
     assert len(rohlik.browser_opened) == 1 and rohlik.grants() == ["authorization_code"]
     # nine hours later: the 8-hour access token has expired, the refresh token is still valid
-    secrets = SecretStore(backend=rohlik.keyring)
-    access = json.loads(secrets.get("access_token"))
-    access["expires_at"] = time.time() - 3600
-    secrets.set("access_token", json.dumps(access))
+    expire_access_token(rohlik)
 
 
 def test_a_new_process_refreshes_an_expired_access_token_silently(rohlik, capsys):
@@ -284,6 +317,90 @@ def test_a_rejected_refresh_asks_for_login_without_opening_a_browser(rohlik, cap
     assert rohlik.grants(mark) == ["refresh_token"]
     assert len(rohlik.browser_opened) == 1, "a run never opens a browser"
     assert not rohlik.tool_calls(mark)
+
+
+def free_the_saved_port(rohlik) -> None:
+    """As days after a login: the saved callback port is free again (right after a login, Linux and macOS may hold it
+    in TIME_WAIT, and a login that reused a free port's registration would then re-register anyway)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    auth = AuthFile(rohlik.data_dir)
+    client = auth.load()["client"]
+    auth.update(client={**client, "port": port, "redirect_uris": [f"http://127.0.0.1:{port}/callback"]})
+
+
+def test_an_expired_client_secret_asks_for_login_and_login_registers_a_new_client(rohlik, capsys):
+    """§4.2: Rohlik's client secrets expire after 30 days and the SDK ignores `client_secret_expires_at`. Every token
+    request of the old registration then fails with 401 invalid_client, so the first run that needs a refresh asks for
+    `login`, and `login` registers a new client instead of failing on the old one."""
+    log_in_then_expire(rohlik, capsys)
+    rohlik.clients["client-1"]["expires_at"] = time.time() - 60  # 30 days on
+    mark = len(rohlik.requests)
+    env = command(capsys, "run")
+    assert env["status"] == "auth_required" and env["data"] == {"wrote": False}, env
+    assert rohlik.token_clients(mark) == [("refresh_token", "client-1")] and not rohlik.tool_calls(mark)
+    assert len(rohlik.browser_opened) == 1 and rohlik.registered == 1, "a run neither opens a browser nor registers"
+
+    free_the_saved_port(rohlik)
+    mark = len(rohlik.requests)
+    env = command(capsys, "login")
+    assert env["status"] == "ok" and env["data"]["refresh_token_issued"] is True, env
+    assert rohlik.registered == 2 and len(rohlik.browser_opened) == 2
+    assert parse_qs(urlparse(rohlik.browser_opened[-1]).query)["client_id"] == ["client-2"]
+    assert rohlik.token_clients(mark) == [("authorization_code", "client-2")]
+    assert SecretStore(backend=rohlik.keyring).get("client_secret") == "secret-2"
+    saved = AuthFile(rohlik.data_dir).load()
+    assert saved["client"]["client_id"] == "client-2"
+    assert saved["server_metadata"]["authorization_server"]["token_endpoint"] == TOKEN
+    assert "secret-2" not in (rohlik.data_dir / "auth.json").read_text(), "never secrets in auth.json"
+
+    expire_access_token(rohlik)  # 8 hours later, the new session refreshes with the new client
+    mark = len(rohlik.requests)
+    env = command(capsys, "run", "--dry-run")
+    assert env["status"] in ("needs_tags", "insufficient_history"), env
+    assert rohlik.token_clients(mark) == [("refresh_token", "client-2")] and len(rohlik.browser_opened) == 2
+
+
+def test_login_starts_afresh_even_while_the_session_and_its_registration_are_valid(rohlik, capsys):
+    """Every `login` drops the stored session and registration: it never depends on whether Rohlik still accepts the
+    old client (dropped early, or expired)."""
+    command(capsys, "login")
+    free_the_saved_port(rohlik)
+    mark = len(rohlik.requests)
+    env = command(capsys, "login")
+    assert env["status"] == "ok", env
+    assert rohlik.registered == 2 and len(rohlik.browser_opened) == 2
+    assert rohlik.token_clients(mark) == [("authorization_code", "client-2")]
+
+
+@pytest.mark.parametrize("reason", ["client_secret_expires_at", "token_endpoint_auth_method"])
+def test_a_rejected_token_exchange_fails_login_after_one_browser_visit(rohlik, capsys, reason):
+    """Only a registration refused before the browser step is retried, whatever the token endpoint's answer says."""
+    rohlik.reject_clients = reason
+    env = command(capsys, "login")
+    assert env["status"] == "error" and env["data"]["stage"] == "login", env
+    assert "invalid_client" in env["summary_md"]
+    assert rohlik.registered == 1 and len(rohlik.browser_opened) == 1 and rohlik.grants() == ["authorization_code"]
+
+
+def test_login_fails_when_the_keyring_cannot_remove_the_previous_session(rohlik, capsys, monkeypatch):
+    """The keyring swallows failed deletes. A token that survives would let the SDK reuse the old session without a
+    browser, so `login` would report success while still logged in as before."""
+    import keyring
+    import keyring.errors
+
+    assert command(capsys, "login")["status"] == "ok"
+
+    def refused(service, name):
+        raise keyring.errors.PasswordDeleteError("Keychain refused the delete")
+    monkeypatch.setattr(keyring, "delete_password", refused)
+    mark = len(rohlik.requests)
+    env = command(capsys, "login")
+    assert env["status"] == "error" and env["data"]["stage"] == "login", env
+    assert "couldn't remove the previous Rohlik session" in env["summary_md"] and env["data"]["actions"]
+    assert len(rohlik.requests) == mark and len(rohlik.browser_opened) == 1, "nothing was sent"
+    assert AuthFile(rohlik.data_dir).load()["client"]["client_id"] == "client-1", "the old session stays usable"
 
 
 def test_a_keyring_that_cannot_be_read_gives_an_error_envelope(rohlik, capsys, monkeypatch):

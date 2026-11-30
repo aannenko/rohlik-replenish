@@ -3,7 +3,7 @@
 A skill that fills your [Rohlik.cz](https://www.rohlik.cz) cart for the next delivery from your own order history —
 without asking what to buy. You review the cart and check out in the Rohlik app or website; the skill never places,
 changes or cancels an order. The agent instructions are in [`SKILL.md`](SKILL.md); the
-[specification](../../docs/spec.md) is v1.18.
+[specification](../../docs/spec.md) is v1.19.
 
 ## Install uv
 
@@ -22,10 +22,12 @@ system Python (e.g. 3.15) uv downloads a managed 3.14 instead of building packag
 uv run replenish.py login
 ```
 
-This registers the engine as an OAuth client with Rohlik (once), opens your browser at Rohlik's login page and
-prints the URL on stderr. Log in and approve; the page then says "Rohlik login complete". It waits up to 5 minutes.
+This registers the engine as a new OAuth client with Rohlik, opens your browser at Rohlik's login page and prints
+the URL on stderr. Log in and approve; the page then says "Rohlik login complete". It waits up to 5 minutes.
 Rohlik issues a refresh token, and each run refreshes the 8-hour access token itself, so you log in again only when a
-run reports `auth_required` (routine; a run never opens a browser).
+run reports `auth_required` (routine; a run never opens a browser). Expect that about once a month: Rohlik's client
+secrets expire 30 days after registration, which is why each login registers anew. Starting `login` ends the
+previous session, even if you don't finish it.
 
 Secrets (client secret, access and refresh tokens) live only in the OS keyring (Windows Credential Manager, macOS
 Keychain, Secret Service), under the service name `rohlik-replenish`; long tokens are split across numbered entries.

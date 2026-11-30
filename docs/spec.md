@@ -1,4 +1,4 @@
-# Rohlik replenishment skill — specification v1.18
+# Rohlik replenishment skill — specification v1.19
 
 Source of truth for the implementation. An implementer needs only this document plus the dataset and reference script of §15, which hold real purchase history and are kept outside the repository.
 
@@ -119,12 +119,14 @@ Source of truth for the implementation. An implementer needs only this document 
     - Its grants are `authorization_code`, `refresh_token` and device code (`/oauth2/device_authorization`).
     - It appears to be Spring Authorization Server. Its defaults issue **no refresh token to public clients** on the authorization-code grant, and use 5-minute access tokens and 60-minute refresh tokens.
 - **Login strategy**, resolved in V2 in this order:
-    1. dynamic registration as a **confidential** client (`client_secret_basic` or `client_secret_post`), using authorization code + PKCE and a fixed, persisted loopback redirect `http://127.0.0.1:<port>/callback` (re-register if the port is busy);
+    1. dynamic registration as a **confidential** client (`client_secret_basic` or `client_secret_post`), using authorization code + PKCE and a loopback redirect `http://127.0.0.1:<port>/callback` on a free port. **Every `login` registers a new client**, so that an expired registration can't make login fail: Rohlik's client secrets expire 30 days after registration (`client_secret_expires_at`, which the SDK ignores), and Rohlik then rejects every token request of that client with 401 `invalid_client`. A login therefore needs the registration endpoint to work;
     2. the device authorization grant (RFC 8628; the SDK has no provider for it).
   Use the first that works, and record whether a refresh token is issued and the token lifetimes.
   *Resolved 2026-10-26 (V2): strategy 1 works. Rohlik registers the client as `client_secret_post` even when `client_secret_basic` is requested, issues a refresh token, and access tokens last 8 hours (28,799 s); the refresh-token lifetime isn't reported. The 5-minute default above doesn't apply.*
-- **Session policy (decided):** whenever no valid session exists, the user logs in again in the browser via `login`. This is routine, not an error.
+- **Session policy (decided):** whenever no valid session exists, the user logs in again in the browser via `login`. This is routine, not an error. A refresh needs the registration's client secret, so a session ends when that secret expires, 30 days after `login`: the first run that then needs a refresh asks for `login`.
 - **`login`:**
+    - starts afresh: drops the stored tokens (a token the keyring fails to delete is a keyring error, before anything is sent) and registration, keeping the server metadata, then registers a new client (strategy 1). The previous session is gone even if the login isn't finished;
+    - retries with the other client authentication method only when the registration is refused, before the browser opens;
     - opens the system browser at the authorization URL, or shows the device user code;
     - also prints it to stderr, flushed;
     - gives up after 5 minutes.
@@ -999,7 +1001,7 @@ Everything else is a constant of the engine; the backtest may vary constants thr
 - **Fit:** a 6 l pack at 25 CZK/l against a P90 of 2 l loses to 1 l packs at 30 CZK; a pack within 1.5 × of the line's limit stays a candidate; when none fits, the smallest pack; `solo` falls back when the fit rule drops its preferred product.
 - **Missing live data:** a tag whose agent-owned SKU got no details keeps its lines and isn't re-planned; details failing for every ID fail the run before any write; a batch failing on transport isn't split into single IDs; the read budget stops a hung run.
 - **Cart reads:** a line without a readable quantity, or no `items` map, fails the read, with zero writes.
-- **Auth:** an expired access token with a valid refresh token refreshes silently in a fresh process; a rejected refresh gives `auth_required` without opening a browser; a keyring failure gives an `error` envelope; without a refresh token, the lifetime check uses the time at the start of the write phase.
+- **Auth:** an expired access token with a valid refresh token refreshes silently in a fresh process; a rejected refresh gives `auth_required` without opening a browser; an expired client secret gives `auth_required` in the first run that needs a refresh, and the next `login` registers a new client, whose refresh then works; `login` starts afresh also while the stored session and registration are valid; a token the keyring can't delete fails `login` before anything is sent; a rejected code exchange fails `login` after one browser visit, whatever its error text; a keyring failure gives an `error` envelope; without a refresh token, the lifetime check uses the time at the start of the write phase.
 - **Envelopes:** every command prints exactly one envelope, also on an unexpected exception (stage `internal`); a run failing before its write-ahead commit is stored as `failed`, with the upcoming orders it read.
 - **Miss rule:**
   - a line the agent added and the user removed is a miss; 2 misses pause; a purchase resets and unpauses;
@@ -1178,7 +1180,7 @@ Everything else is a constant of the engine; the backtest may vary constants thr
 Resolve each with read-only calls before relying on it, and record the findings in `reference/rohlik-api-notes.md`. Write calls happen only in an explicit non-dry `run`.
 - **V1** Server-side tool names and input schemas (`tools/list`). *Resolved from the tool schemas, 2026-10-07; confirmed live 2026-10-26 (58 tools, all allowlisted ones present). Confirm with `tools/list` at startup.*
 - **V2** Login:
-    - confidential-client registration with auth code + PKCE and a fixed loopback port;
+    - confidential-client registration with auth code + PKCE and a loopback redirect;
     - then the device grant;
     - whether refresh tokens are issued; token lifetimes; the minimal working scopes.
   *Resolved 2026-10-26 (§4.2): the first strategy works, with a refresh token, 8-hour access tokens and scopes `openid email roles`; the device grant wasn't needed. A refresh in a new process needs the persisted token endpoint (§4.2); a live refresh after the 8 hours is still to be observed.*
