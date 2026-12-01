@@ -58,8 +58,9 @@ Users install `main`: the marketplace's source is the repository itself. So a co
 (`SKILL.md`, `reference/`, `replenish.py` and its lock, `.python-version`, `engine/`) is a release, and it bumps the
 version. Claude Code offers an update only when `version` changes.
 
-1. The version follows the spec: spec vX.Y is plugin X.Y.0. With a spec change, bump the version in `docs/spec.md`
-   (title), the skill's `README.md` (first paragraph) and `.claude-plugin/plugin.json`; without one, bump only the
-   patch in `plugin.json`. `tests/test_packaging.py` checks that they agree.
+1. A new spec vX.Y starts at plugin X.Y.0. When specified behaviour changes, bump the version in `docs/spec.md`
+   (title), the skill's `README.md` (first paragraph) and `.claude-plugin/plugin.json`. Releases without a behaviour
+   change to the spec, including editorial compaction, keep vX.Y and bump only the patch in `plugin.json`.
+   `tests/test_packaging.py` checks that they agree.
 2. Once CI passes on that commit, run `gh release create vX.Y.Z --target <its SHA> --title vX.Y.Z --notes "…"`. Say
    in the notes when the release upgrades the database.

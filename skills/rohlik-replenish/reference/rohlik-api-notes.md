@@ -7,20 +7,22 @@ changed or cancelled, and no checkout, timeslot, claim, credit, address or payme
 
 | Item | Status | Finding |
 | --- | --- | --- |
-| V1 tools | resolved | `tools/list` (engine client, after login) lists 58 tools including every tool the engine uses: `fetch_orders`, `get_product_details`, `get_cart`, `get_timeslots_checkout`, `get_user_info`, `get_checkout_link`, `add_items_to_cart`, `update_cart_item` (the eight on the allowlist; the engine removes a line with `update_cart_item` quantity 0). Every tool takes a `context` string. `fetch_orders.order_type` ∈ delivered/upcoming/both/cancelled; `update_cart_item.quantity` is an integer ≥ 0; `get_product_details.include_description` defaults to true. The engine checks the allowlisted names on every `run` and stops with stage `tools` if one is missing. |
+| V1 tools | resolved | The 2026-10-07 schemas and authenticated `tools/list` on 2026-10-26 confirmed all eight allowlisted tools (§4.3) among 58 server tools. Every tool takes a `context` string. `fetch_orders.order_type` ∈ delivered/upcoming/both/cancelled; `update_cart_item.quantity` is an integer ≥ 0; `get_product_details.include_description` defaults to true. |
 | V2 login | resolved | Dynamic client registration as a **confidential** client works. The engine asks for `client_secret_basic`; Rohlik registered the client with **`client_secret_post`** (RFC 7591 allows the substitution; the SDK follows the registered method). Registered scopes `openid offline_access roles profile email`; granted `openid roles email`. Authorization code + PKCE `S256` with the loopback redirect `http://127.0.0.1:<port>/callback` works. A **refresh token is issued**. The access token lives **28,799 s (8 h)**; the refresh-token lifetime is not reported. The device grant is not needed and not implemented. The **client secret expires 30 days after registration** (`client_secret_expires_at`, observed 2026-11-30); a refresh or code exchange then answers 401 `invalid_client` "Client authentication failed: client_secret_expires_at", so every `login` registers a new client (§4.2). |
 | V3 product details | partly | Sold-out products (3 checked): `availabilityStatus: UNAVAILABLE`, `maxAvailableAmount: 0`, `availabilityReason: "Vyprodáno."`, `maxBasketAmountReason: "AVAILABLE"`, **no** `expectedReplenishment`. PREORDER was not observed. Extra fields seen: `productId`, `prices.salePriceStyle`. The tool description now also mentions `xtraMembershipRequired` and `prices.xtraMemberPrice` (an Xtra-only offer the customer isn't receiving); the engine ignores them and prices with `salePrice` when its sale counts, else `originalPrice`. |
-| V4 cart writes | resolved | `update_cart_item` on a product **not** in the cart **fails** ("Cart item not found (product_id=…)"), so absent lines use `add_items_to_cart`; after a write error the engine re-reads the cart and retries with `add_items_to_cart` only if the re-read shows no line, else (line present, or the re-read failed) with the idempotent `update_cart_item`. Weighed products are added **in pieces**: quantity 1 → one piece, the cart line shows `quantity: 1`, `textualAmount: "cca 170 g"`, `maxBasketAmount: 50`; a second add of 1 makes it 2 (adds to the line). `remove_cart_item` removes the line (not allowlisted). `add_items_to_cart` answers `success: true` with an `items_failed_to_add` list for products it could not add; the engine treats a non-empty list as a failed write. |
-| V5 upcoming `orderTime` | open | No upcoming order existed on 2026-10-26. The placement inference and reference run (§6.6) stay, with their tests. |
+| V4 cart writes | resolved | `update_cart_item` on a product **not** in the cart **fails** ("Cart item not found (product_id=…)"). Weighed products are added **in pieces**: quantity 1 → one piece, the cart line shows `quantity: 1`, `textualAmount: "cca 170 g"`, `maxBasketAmount: 50`; a second add of 1 makes it 2 (adds to the line). `remove_cart_item` removes the line (not allowlisted). `add_items_to_cart` answers `success: true` with an `items_failed_to_add` list for products it could not add. See §§4.4, 6.15 for failure handling and the absent-line write protocol. |
+| V5 upcoming `orderTime` | open | No upcoming order existed on 2026-10-07 or 2026-10-26. The placement inference and reference run (§6.6) stay. Warranty field names and weighed piece quantities were confirmed (Response shapes below). |
 | V6 minimum order | resolved | `get_cart.data`: `totalPrice`, `totalSavings`, `minimalStandardOrderPrice` (749), `minimalDeliveryPointOrderPrice` (500), `minimalOrderPrice` (749), `submitConditionPassed`. `get_user_info` also has `minimum_order_value` (unused). |
-| V7 paging | resolved (spec) | Not re-tested beyond the first sync: a limit-only call returned the newest orders, and forward paging from today − 365 days cached all 42 orders of the last 12 months. |
-| V8 cart added to a placed order | open | Out of scope (§1.4); not tested (it would modify an order). |
+| V7 paging | resolved | On 2026-10-07 a limit-only call returned the newest 15 newest first; date ranges truncated to the oldest 15 oldest first. `date_to` is exclusive: an order on 30 Nov appeared in [30 Nov, 1 Dec), not [29 Nov, 30 Nov). [2026-10-06, 2026-10-26) returned an order placed on 10-25 and delivered on 10-26: ranges filter on order date. Forward paging from today − 365 days cached all 42 orders of the last 12 months. |
+| V8 cart added to a placed order | open | Out of scope (§1.4); not tested (it would modify an order). No suborder was seen in 44 orders. The four totals at 3–31 % of their line sums reflected `creditsUsed`, not suborders. |
 | V9 checkout publication lag | open | Needs a real checkout; not tested. The checkout-pending rule stays. |
-| V10 delivered vs upcoming | open | Needs a delivery in progress; not tested. `order_type="cancelled"` listed one cancelled order (2019), with `id`, `orderTime`, `itemsCount`, `state` only. |
+| V10 delivered vs upcoming | open | The handoff needs a delivery in progress; not tested. `order_type="cancelled"` lists all-time cancellations with ID, order time, count, state and totals, no lines or slot (2026-10-07); the one 2019 cancellation read on 2026-10-26 had `id`, `orderTime`, `itemsCount` and `state` only. Cancelling re-adds items to the cart by default. |
 | V11 price fixed at checkout or delivery | open | Needs a real order; not tested. |
 
 ## Response shapes (verified)
 
+- The 2026-10-07 read-only checks and earlier recordings distinguished the envelopes now specified in §4.4:
+  delivered `orders`, cart `data`, bare details map and timeslot `data.availabilityDays`; `success` isn't universal.
 - Every text result repeats the payload wrapped as `{"result": …}` after the first JSON value; some tools (e.g.
   `get_user_info`) also return `structuredContent`. The engine prefers `structuredContent`, else parses only the first
   JSON value of the first text block, and unwraps a lone `{"result": …}`.
@@ -31,7 +33,16 @@ changed or cancelled, and no checkout, timeslot, claim, credit, address or payme
   `2026-10-26 08:00-09:00`; `items[]` with `id`, `name`, `unit`, `textualAmount`, `quantity`, `totalPrice` (a number)
   and `currency`; `priceComposition.*` as `{amount, currency}`; `warrantyInfo.enabledData/disabledData[]` with
   `productId`, `inventoryId`, `pieces`, `alreadyClaimedPieces`, `remainingPieces`, `weighted`, `totalWeight`,
-  `pricePerPiece` and `total` as strings.
+  `pricePerPiece` and `total` as monetary strings (e.g. "119.9 CZK").
+- Older delivered lines can lack `items[].quantity` (present since late August 2026). All 218 weighed lines measured
+  had whole-piece quantities; 28 of 70 weighed SKUs had several delivery texts (e.g. lemon 180 g and 300 g).
+  Product details reported a nominal "cca 150 g" matching 10.64 CZK ÷ 70.9 CZK/kg. Compensation can appear as a
+  duplicate free line alongside the paid one. `order_type="both"` hid upcoming orders.
+- Product details (2026-10-07 and recordings): 7 of 163 sale entries lacked `originalPrice`; small standing discounts
+  (e.g. −10 % on milk) often had no end date, others ended months or years ahead. Of 91 sales of at least 35 %, 83
+  had end dates (median 2 days left). Six of 465 entries lacked `stock`; `maxAvailableAmount` was usually 50, as
+  low as 4. AVAILABLE had no `expectedReplenishment`; recorded PREORDER bread had a timestamp (live confirmation
+  remains open in V3). No category, weighed flag or multi-buy field.
 - `fetch_orders` (upcoming, none): `{"success": true, "data": null, "message": "No upcoming orders found…",
   "is_empty": true}`.
 - `get_cart` (empty): `data.items` is `{}`, `totalPrice` 0.
@@ -40,12 +51,15 @@ changed or cancelled, and no checkout, timeslot, claim, credit, address or payme
   **Late in the day, day "0" can fail** (live, 2026-11-01): at 14:42 it answered with same-day slots, but at 20:04 it
   answered with the tool's usage hint as its message ("All times are in 24-hour format with a 12-hour hint in
   parentheses. IMPORTANT: …") and no `availabilityDays`, which the engine reads as a failed call.
-    It reads each day on its own (§6.5): a failed day is skipped, and only a transport failure that
-  outlasts its retries ends the search. The warning says which: "no free delivery slot in the next 4 days", or
-  "couldn't read the delivery slots for N of the next 4 days".
+  See §6.5 for the per-day failure and warning rules.
 
 ## OAuth metadata (public, read 2026-10-26)
 
+- Discovery on 2026-10-06 advertised authorization code with PKCE `S256`, refresh tokens and device code at
+  `/oauth2/device_authorization`. The apparent Spring Authorization Server defaults (no public-client refresh on
+  the code grant, 5-minute access and 60-minute refresh tokens) were not measurements of Rohlik's session; V2
+  records the actual confidential registration and granted scopes. On 2026-10-31 a new process refreshed silently
+  54 hours after login, confirming the stored token endpoint works past the 8-hour access lifetime.
 - `https://mcp.rohlik.cz/.well-known/oauth-protected-resource/mcp`: resource `https://mcp.rohlik.cz/mcp`,
   authorization server `https://identity.rohlik.cz`, scopes `openid email roles`. The root variant and
   `mcp.rohlik.cz/.well-known/oauth-authorization-server` answer 404.

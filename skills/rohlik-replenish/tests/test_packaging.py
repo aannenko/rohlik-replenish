@@ -28,7 +28,7 @@ def test_the_plugin_and_its_marketplace_entry_name_the_skill():
 
 
 def test_the_plugin_version_follows_the_specification():
-    """Spec vX.Y is plugin X.Y.Z (Z for releases without a spec change); the skill's README names the same spec.
+    """Spec vX.Y is plugin X.Y.Z (Z for releases without a behaviour change to the spec); the skill's README names the same spec.
     Only plugin.json carries the version: Claude Code warns when the marketplace entry has one too."""
     version = manifest("plugin.json")["version"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
